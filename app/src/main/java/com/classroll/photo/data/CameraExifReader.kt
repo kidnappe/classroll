@@ -3,6 +3,9 @@ package com.classroll.photo.data
 import android.content.Context
 import android.net.Uri
 import androidx.exifinterface.media.ExifInterface
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 
 /**
  * 读相机 EXIF。相册里移动、裁剪、编辑过的副本通常会保留 Make/Model，
@@ -19,4 +22,16 @@ class CameraExifReader(context: Context) {
             make.isNotEmpty() || model.isNotEmpty()
         } ?: false
     }.getOrDefault(false)
+
+    /** 拍摄日期；照片被剥掉 EXIF 时返回 null。 */
+    fun takenDate(uri: String): LocalDate? = runCatching {
+        appContext.contentResolver.openInputStream(Uri.parse(uri))?.use { stream ->
+            val exif = ExifInterface(stream)
+            val raw = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
+                ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
+            raw?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                LocalDateTime.parse(it, DateTimeFormatter.ofPattern("yyyy:MM:dd HH:mm:ss")).toLocalDate()
+            }
+        }
+    }.getOrNull()
 }

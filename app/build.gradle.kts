@@ -20,8 +20,8 @@ android {
         applicationId = "com.classroll.photo"
         minSdk = 29
         targetSdk = 35
-        versionCode = 22
-        versionName = "1.0.8"
+        versionCode = 39
+        versionName = "1.1.14"
 
         // 发布包只带手机用到的 ABI；模拟器用的 x86/x86_64 仅在 debug 构建里保留。
         ndk {
@@ -53,6 +53,15 @@ android {
         compose = true
         buildConfig = true
     }
+
+    applicationVariants.all {
+        val variantName = versionName
+        outputs.all {
+            if (this is com.android.build.gradle.internal.api.BaseVariantOutputImpl) {
+                outputFileName = "Classroll-$variantName.apk"
+            }
+        }
+    }
 }
 
 dependencies {
@@ -78,3 +87,4 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517")
 }
+

@@ -117,6 +117,7 @@ fun AppShell(
     var pendingIncludeArchived by remember { mutableStateOf(false) }
     var pendingSessionIds by remember { mutableStateOf<Set<String>?>(null) }
     var pendingAddTarget by remember { mutableStateOf<ArchiveAddTarget?>(null) }
+    var pendingAddAfterPermission by remember { mutableStateOf(false) }
     var lastScanSessionIds by remember { mutableStateOf<Set<String>?>(null) }
     var photoViewer by remember { mutableStateOf<PhotoViewer?>(null) }
     var candidateViewer by remember { mutableStateOf<CandidateViewer?>(null) }
@@ -134,9 +135,20 @@ fun AppShell(
         }
     }
 
+    val addPhotosLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
+        val target = pendingAddTarget
+        pendingAddTarget = null
+        if (target != null && uris.isNotEmpty()) viewModel.addArchivedPhotos(target, uris)
+    }
     val permissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
         hasFullAccess = MediaPermission.hasFullAccess(context)
-        if (hasFullAccess) {
+        if (pendingAddAfterPermission) {
+            pendingAddAfterPermission = false
+            if (!hasFullAccess) {
+                notify("没有「全部照片」权限，添加的照片只能按临时链接登记，应用更新或重启后会打不开")
+            }
+            addPhotosLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+        } else if (hasFullAccess) {
             viewModel.startFullScan(pendingIncludeArchived, pendingSessionIds)
         } else {
             notify("没有获得全部照片权限；可以改用手动选择照片识别")
@@ -162,11 +174,6 @@ fun AppShell(
     val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
         if (uri != null) viewModel.exportIndex(uri)
     }
-    val addPhotosLauncher = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia()) { uris ->
-        val target = pendingAddTarget
-        pendingAddTarget = null
-        if (target != null && uris.isNotEmpty()) viewModel.addArchivedPhotos(target, uris)
-    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -183,6 +190,9 @@ fun AppShell(
             viewModel.consumeNotice()
         }
     }
+
+    // 权限从“部分照片”变成“全部照片”后，媒体库才看得到全部原图，需要重新核对哪些真的失效了。
+    LaunchedEffect(hasFullAccess) { viewModel.refreshLibrary() }
 
     fun openScanFlow() {
         flowOrigin = currentTab
@@ -331,20 +341,30 @@ fun AppShell(
                     AppTab.Library -> LibraryScreen(
                         items = state.archiveItems,
                         added = state.archive?.copied ?: 0,
+                        layout = state.libraryLayout,
                         onScan = ::openScanFlow,
-                        onOpenPhotos = { photos, index ->
-                            val clicked = photos.getOrNull(index)
-                            val all = state.archiveItems
-                            val start = all.indexOfFirst { it.uri == clicked?.uri }.takeIf { it >= 0 } ?: 0
-                            photoViewer = PhotoViewer(if (all.isEmpty()) photos else all, start)
-                        },
+                        onOpenPhotos = { photos, index -> photoViewer = PhotoViewer(photos, index) },
                         onRemovePhotos = viewModel::deleteArchivedItems,
                         onAddPhotos = { target ->
                             pendingAddTarget = target
-                            addPhotosLauncher.launch(
-                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                            )
+                            if (hasFullAccess) {
+                                addPhotosLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                )
+                            } else {
+                                // 手动添加要长期有效，得先能换算成媒体库里的真实文件，所以这里先申请「全部照片」。
+                                pendingAddAfterPermission = true
+                                permissionLauncher.launch(MediaPermission.requiredPermissions())
+                            }
                         },
+                        onAddCourse = viewModel::addCustomCourse,
+                        onAddSession = viewModel::addCustomSession,
+                        onRemoveSession = viewModel::removeCustomSession,
+                        onRemoveWeekSession = viewModel::removeArchivedSession,
+                        onReorderCourses = viewModel::setCourseOrder,
+                        onReorderPhotos = viewModel::setPhotoOrder,
+                        onDeleteCourse = viewModel::deleteArchiveCourse,
+                        onDeleteWeek = viewModel::removeArchivedWeek,
                     )
                     AppTab.Settings -> SettingsScreen(
                         schedule = state.schedule,

@@ -58,6 +58,14 @@ data class ArchivePhoto(
     val takenAt: LocalDateTime?,
 )
 
+/** 媒体库里的一行图片，只取判断“还在不在”需要的字段。 */
+data class ImageRow(
+    val id: Long,
+    val displayName: String,
+    val relativePath: String,
+    val size: Long = 0L,
+)
+
 /** 归档库里的一张照片，带学期、课程、教学周和日期，用于按周/按课程分组。 */
 data class ArchiveItem(
     val term: String,
@@ -189,14 +197,35 @@ class MediaArchiveStore(private val context: Context) {
         items
     }
 
-    /** 当前媒体库里还存在的照片 ID，用来判断索引条目是否失效。 */
-    suspend fun aliveImageIds(): Set<Long> = withContext(Dispatchers.IO) {
-        val ids = mutableSetOf<Long>()
-        resolver.query(collection, arrayOf(MediaStore.Images.Media._ID), null, null, null)?.use { cursor ->
+    /** 媒体库里当前可见的照片行；id 会变，路径+文件名更稳，用来判断索引条目还在不在。 */
+    suspend fun imageRows(): List<ImageRow> = withContext(Dispatchers.IO) {
+        val rows = mutableListOf<ImageRow>()
+        resolver.query(
+            collection,
+            arrayOf(
+                MediaStore.Images.Media._ID,
+                MediaStore.Images.Media.DISPLAY_NAME,
+                MediaStore.Images.Media.RELATIVE_PATH,
+                MediaStore.Images.Media.SIZE,
+            ),
+            null,
+            null,
+            null,
+        )?.use { cursor ->
             val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
-            while (cursor.moveToNext()) ids += cursor.getLong(idColumn)
+            val nameColumn = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+            val pathColumn = cursor.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
+            val sizeColumn = cursor.getColumnIndex(MediaStore.Images.Media.SIZE)
+            while (cursor.moveToNext()) {
+                rows += ImageRow(
+                    id = cursor.getLong(idColumn),
+                    displayName = if (nameColumn >= 0) cursor.getString(nameColumn).orEmpty() else "",
+                    relativePath = if (pathColumn >= 0) cursor.getString(pathColumn).orEmpty() else "",
+                    size = if (sizeColumn >= 0 && !cursor.isNull(sizeColumn)) cursor.getLong(sizeColumn) else 0L,
+                )
+            }
         }
-        ids
+        rows
     }
 
     /** 删除某门课的归档副本；原图不动。返回删除成功的文件数。 */

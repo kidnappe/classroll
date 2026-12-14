@@ -3,6 +3,7 @@ package com.classroll.photo.scan
 import com.classroll.photo.data.ArchiveAlbum
 import com.classroll.photo.data.ArchiveItem
 import com.classroll.photo.data.ArchivePhoto
+import com.classroll.photo.data.LibraryLayout
 import com.classroll.photo.data.ArchiveResult
 import com.classroll.photo.model.CourseSchedule
 import com.classroll.photo.model.PhotoGroup
@@ -40,6 +41,8 @@ data class ScanUiState(
     val libraryAlbums: List<ArchiveAlbum> = emptyList(),
     /** 归档库全部照片，带学期/课程/教学周/日期，用于按周或按课程分组。 */
     val archiveItems: List<ArchiveItem> = emptyList(),
+    /** 手工添加的课程和归档页的展示顺序。 */
+    val libraryLayout: LibraryLayout = LibraryLayout(),
     val albumPhotos: List<ArchivePhoto> = emptyList(),
     val openAlbum: Pair<String, String>? = null,
 ) {

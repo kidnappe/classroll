@@ -29,6 +29,8 @@ data class ArchiveIndexEntry(
     val date: String,
     val sessionLabel: String,
     val addedAt: String,
+    /** 媒体库里的相对路径，例如 DCIM/Camera/；媒体库 id 变了时靠它找回同一张照片。 */
+    val relativePath: String = "",
 )
 
 /**
@@ -47,11 +49,14 @@ class ArchiveIndexStore(context: Context) {
 
     suspend fun addAll(entries: List<ArchiveIndexEntry>) = withContext(Dispatchers.IO) {
         if (entries.isEmpty()) return@withContext
-        val merged = LinkedHashMap<Long, ArchiveIndexEntry>()
-        read().forEach { merged[it.sourceId] = it }
-        entries.forEach { merged[it.sourceId] = it }
+        val merged = LinkedHashMap<String, ArchiveIndexEntry>()
+        read().forEach { merged[it.uri] = it }
+        entries.forEach { merged[it.uri] = it }
         write(merged.values.toList())
     }
+
+    /** 媒体库 id 变了之后把索引整体改写成新的 id/uri。 */
+    suspend fun rewrite(entries: List<ArchiveIndexEntry>) = withContext(Dispatchers.IO) { write(entries) }
 
     suspend fun removeByUris(uris: Set<String>) = withContext(Dispatchers.IO) {
         if (uris.isEmpty()) return@withContext
@@ -60,6 +65,10 @@ class ArchiveIndexStore(context: Context) {
 
     suspend fun removeCourse(term: String, course: String) = withContext(Dispatchers.IO) {
         write(read().filterNot { it.term == term && it.course == course })
+    }
+
+    suspend fun removeSession(term: String, course: String, sessionLabel: String) = withContext(Dispatchers.IO) {
+        write(read().filterNot { it.term == term && it.course == course && it.sessionLabel == sessionLabel })
     }
 
     suspend fun clear() = withContext(Dispatchers.IO) { write(emptyList()) }
@@ -83,7 +92,8 @@ class ArchiveIndexStore(context: Context) {
     private fun parseItem(item: JSONObject?): ArchiveIndexEntry? {
         if (item == null) return null
         val sourceId = item.optLong("sourceId", 0)
-        if (sourceId <= 0) return null
+        // 负数 id 表示换算不到媒体库行、直接登记了选择器给的链接；0 才是坏数据。
+        if (sourceId == 0L) return null
         val legacyName = item.optString("fileName")
         val displayName = item.optString("displayName").ifBlank { legacyName.ifBlank { "IMG_$sourceId" } }
         val uri = item.optString("uri").ifBlank {
@@ -102,6 +112,7 @@ class ArchiveIndexStore(context: Context) {
             date = date,
             sessionLabel = item.optString("sessionLabel"),
             addedAt = item.optString("addedAt"),
+            relativePath = item.optString("relativePath"),
         )
     }
 
@@ -129,7 +140,8 @@ class ArchiveIndexStore(context: Context) {
                     .put("week", entry.week)
                     .put("date", entry.date)
                     .put("sessionLabel", entry.sessionLabel)
-                    .put("addedAt", entry.addedAt),
+                    .put("addedAt", entry.addedAt)
+                    .put("relativePath", entry.relativePath),
             )
         }
         return JSONObject().put("version", 2).put("items", items).toString(2)

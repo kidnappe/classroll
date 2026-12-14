@@ -3,6 +3,8 @@ package com.classroll.photo.scan
 import android.app.Application
 import android.content.ContentUris
 import android.net.Uri
+import android.os.Build
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import androidx.lifecycle.AndroidViewModel
@@ -13,10 +15,15 @@ import com.classroll.photo.data.BuiltinTimetables
 import com.classroll.photo.data.ArchiveIndexEntry
 import com.classroll.photo.data.ArchiveIndexStore
 import com.classroll.photo.data.ArchiveItem
+import com.classroll.photo.data.ArchiveLayoutStore
 import com.classroll.photo.data.ArchiveResult
 import com.classroll.photo.data.CameraExifReader
 import com.classroll.photo.data.CourseScheduleJson
 import com.classroll.photo.data.CourseScheduleStore
+import com.classroll.photo.data.CustomCourse
+import com.classroll.photo.data.CustomSession
+import com.classroll.photo.data.ImageRow
+import com.classroll.photo.data.LibraryLayout
 import com.classroll.photo.data.MediaArchiveStore
 import com.classroll.photo.data.ScanHistoryStore
 import com.classroll.photo.data.MediaStorePhotoRepository
@@ -42,9 +49,19 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
+import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+
+private data class ResolvedImage(
+    val id: Long,
+    val uri: String,
+    val displayName: String,
+    val relativePath: String,
+    val size: Long = 0L,
+)
 
 class ScanViewModel(application: Application) : AndroidViewModel(application) {
     private val scheduleStore = CourseScheduleStore(application)
@@ -53,6 +70,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
     private val exifReader = CameraExifReader(application)
     private val archiveStore = MediaArchiveStore(application)
     private val archiveIndexStore = ArchiveIndexStore(application)
+    private val layoutStore = ArchiveLayoutStore(application)
     private val historyStore = ScanHistoryStore(application)
     private val mutableState = MutableStateFlow(ScanUiState())
     val state = mutableState.asStateFlow()
@@ -509,6 +527,7 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                 date = taken?.toLocalDate()?.toString() ?: "",
                 sessionLabel = group.session,
                 addedAt = now.toString(),
+                relativePath = photo.relativePath.orEmpty(),
             )
         }
         if (entries.isEmpty()) {
@@ -561,34 +580,169 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
     fun addArchivedPhotos(target: ArchiveAddTarget, uris: List<Uri>) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
-            val resolver = getApplication<Application>().contentResolver
-            val entries = uris.mapNotNull { uri ->
-                val mediaUri = runCatching { MediaStore.getMediaUri(getApplication(), uri) }.getOrNull() ?: uri
-                val id = runCatching { ContentUris.parseId(mediaUri) }.getOrNull()?.takeIf { it > 0 }
-                    ?: return@mapNotNull null
-                val name = resolver.query(mediaUri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                    ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
-                    ?: "IMG_$id"
+            val resolved = withContext(Dispatchers.IO) { uris.map { resolveMediaImage(it) } }
+            val entries = resolved.map { image ->
                 ArchiveIndexEntry(
-                    sourceId = id,
-                    uri = mediaUri.toString(),
-                    displayName = name,
+                    sourceId = image.id,
+                    uri = image.uri,
+                    displayName = image.displayName,
                     term = target.term,
                     course = target.course,
                     week = target.week,
-                    date = target.date,
+                    date = target.date.ifBlank { takenDate(image) ?: LocalDate.now().toString() },
                     sessionLabel = target.sessionLabel,
                     addedAt = LocalDateTime.now().toString(),
+                    relativePath = image.relativePath,
                 )
-            }
-            if (entries.isEmpty()) {
-                mutableState.update { it.copy(notice = "没有读取到可用的图片") }
-                return@launch
             }
             archiveIndexStore.addAll(entries)
             refreshLibrary()
-            mutableState.update { it.copy(notice = "已添加 ${entries.size} 张到 ${target.course}") }
+            val linked = entries.count { it.sourceId < 0 }
+            mutableState.update {
+                it.copy(
+                    notice = when {
+                        linked == 0 -> "已添加 ${entries.size} 张到 ${target.course}"
+                        MediaPermission.hasFullAccess(getApplication()) ->
+                            "已添加 ${entries.size} 张；其中 $linked 张在相册里找不到对应文件，重新扫描后可能显示失效"
+                        else ->
+                            "已添加 ${entries.size} 张；没有「全部照片」权限，$linked 张只能按临时链接登记，应用更新或重启后会打不开"
+                    },
+                )
+            }
         }
+    }
+
+    /**
+     * 选择器返回的 URI 不一定是媒体库行（照片选择器、文件管理器、云盘各不一样），
+     * 这里先换算成媒体库里真实存在的图片行；换算不到就按原链接登记。
+     */
+    private fun resolveMediaImage(uri: Uri): ResolvedImage {
+        val context = getApplication<Application>()
+        val resolver = context.contentResolver
+        val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+
+        fun row(id: Long): ResolvedImage? {
+            if (id <= 0) return null
+            val media = ContentUris.withAppendedId(collection, id)
+            return runCatching {
+                resolver.query(
+                    media,
+                    arrayOf(
+                        MediaStore.Images.Media._ID,
+                        MediaStore.Images.Media.DISPLAY_NAME,
+                        MediaStore.Images.Media.RELATIVE_PATH,
+                        MediaStore.Images.Media.SIZE,
+                    ),
+                    null,
+                    null,
+                    null,
+                )?.use { cursor ->
+                    if (!cursor.moveToFirst()) return@use null
+                    val nameIndex = cursor.getColumnIndex(MediaStore.Images.Media.DISPLAY_NAME)
+                    val pathIndex = cursor.getColumnIndex(MediaStore.Images.Media.RELATIVE_PATH)
+                    val sizeIndex = cursor.getColumnIndex(MediaStore.Images.Media.SIZE)
+                    val name = if (nameIndex >= 0) cursor.getString(nameIndex) else null
+                    val path = if (pathIndex >= 0) cursor.getString(pathIndex) else null
+                    val size = if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) cursor.getLong(sizeIndex) else 0L
+                    ResolvedImage(id, media.toString(), name?.ifBlank { null } ?: "IMG_$id", path.orEmpty(), size)
+                }
+            }.getOrNull()
+        }
+
+        if (uri.authority == MediaStore.AUTHORITY) {
+            runCatching { ContentUris.parseId(uri) }.getOrNull()?.let { id -> row(id)?.let { return it } }
+        }
+        if (DocumentsContract.isDocumentUri(context, uri)) {
+            val documentId = runCatching { DocumentsContract.getDocumentId(uri) }.getOrNull()
+            documentId?.substringAfterLast(':')?.toLongOrNull()?.let { id -> row(id)?.let { return it } }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching { MediaStore.getMediaUri(context, uri) }.getOrNull()?.let { media ->
+                runCatching { ContentUris.parseId(media) }.getOrNull()?.let { id -> row(id)?.let { return it } }
+            }
+        }
+        runCatching {
+            resolver.query(uri, arrayOf(MediaStore.Images.Media._ID), null, null, null)?.use { cursor ->
+                val idIndex = cursor.getColumnIndex(MediaStore.Images.Media._ID)
+                if (idIndex >= 0 && cursor.moveToFirst()) cursor.getLong(idIndex) else null
+            }
+        }.getOrNull()?.let { id -> row(id)?.let { return it } }
+
+        val picked = runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use null
+                val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                val name = if (nameIndex >= 0) cursor.getString(nameIndex) else null
+                val size = if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) cursor.getLong(sizeIndex) else null
+                name to size
+            }
+        }.getOrNull()
+        val pickedName = picked?.first
+        val pickedSize = picked?.second
+        if (!pickedName.isNullOrBlank()) {
+            val selection = if (pickedSize != null) {
+                "${MediaStore.Images.Media.DISPLAY_NAME} = ? AND ${MediaStore.Images.Media.SIZE} = ?"
+            } else {
+                "${MediaStore.Images.Media.DISPLAY_NAME} = ?"
+            }
+            val args = if (pickedSize != null) arrayOf(pickedName, pickedSize.toString()) else arrayOf(pickedName)
+            runCatching {
+                resolver.query(
+                    collection,
+                    arrayOf(MediaStore.Images.Media._ID),
+                    selection,
+                    args,
+                    "${MediaStore.Images.Media.DATE_ADDED} DESC, ${MediaStore.Images.Media._ID} DESC",
+                )?.use { cursor -> if (cursor.moveToFirst()) cursor.getLong(0) else null }
+            }.getOrNull()?.let { id -> row(id)?.let { return it } }
+        }
+        // 有些系统相册选择器给的是缓存文件链接（形如 <媒体库id>_1_1_<文件大小>.jpg），文件名里就带着媒体库 id 和大小。
+        val stem = pickedName?.substringBeforeLast('.')?.split('_').orEmpty()
+        if (stem.size >= 2) {
+            val cacheId = stem.first().toLongOrNull()
+            val cacheSize = stem.last().toLongOrNull()
+            val expectedSize = pickedSize?.takeIf { it > 0L } ?: cacheSize?.takeIf { it > 0L }
+            if (cacheId != null && cacheId > 0L) {
+                row(cacheId)?.takeIf { expectedSize == null || it.size == expectedSize }?.let { return it }
+            }
+        }
+        if (pickedSize != null && pickedSize > 0L) {
+            runCatching {
+                resolver.query(
+                    collection,
+                    arrayOf(MediaStore.Images.Media._ID),
+                    "${MediaStore.Images.Media.SIZE} = ?",
+                    arrayOf(pickedSize.toString()),
+                    null,
+                )?.use { cursor -> if (cursor.count == 1 && cursor.moveToFirst()) cursor.getLong(0) else null }
+            }.getOrNull()?.let { id -> row(id)?.let { return it } }
+        }
+        // 兜底：换算不到媒体库行时直接登记选择器给的链接，id 用负数占位，刷新时改用“能不能打开”判断是否失效。
+        val fallbackName = pickedName?.takeIf { it.isNotBlank() } ?: uri.lastPathSegment ?: "照片"
+        return ResolvedImage(-1L - (uri.toString().hashCode().toLong() and 0xFFFFFFFFL), uri.toString(), fallbackName, "")
+    }
+
+    /** 手动加进来的照片没有课表时间：先读 EXIF，再读媒体库，都没有就用加入当天。 */
+    private fun takenDate(image: ResolvedImage): String? {
+        exifReader.takenDate(image.uri)?.let { return it.toString() }
+        if (image.id <= 0) return null
+        return runCatching {
+            getApplication<Application>().contentResolver.query(
+                ContentUris.withAppendedId(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, image.id),
+                arrayOf(MediaStore.Images.Media.DATE_TAKEN),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (!cursor.moveToFirst()) return@use null
+                val index = cursor.getColumnIndex(MediaStore.Images.Media.DATE_TAKEN)
+                if (index < 0 || cursor.isNull(index)) return@use null
+                val millis = cursor.getLong(index)
+                if (millis <= 0) return@use null
+                Instant.ofEpochMilli(millis).atZone(ZoneId.systemDefault()).toLocalDate().toString()
+            }
+        }.getOrNull()
     }
 
     /** 只移除归档记录，不删除系统相册里的原图。 */
@@ -596,6 +750,13 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
             archiveIndexStore.removeByUris(uris)
+            layoutStore.update { layout ->
+                layout.copy(
+                    photoOrder = layout.photoOrder
+                        .mapValues { (_, saved) -> saved.filterNot { it in uris } }
+                        .filterValues { it.isNotEmpty() },
+                )
+            }
             refreshLibrary()
             mutableState.update { it.copy(notice = "已从归档移除 ${uris.size} 张，原图未删除") }
         }
@@ -603,21 +764,73 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
 
     fun refreshLibrary() {
         viewModelScope.launch {
+            val context = getApplication<Application>()
+            // 没有“全部照片”权限时媒体库只返回被授权的那几张，看不到不等于原图没了，所以不下“失效”的结论。
+            val fullAccess = MediaPermission.hasFullAccess(context)
             val entries = runCatching { archiveIndexStore.load() }.getOrDefault(emptyList())
-            val alive = runCatching { archiveStore.aliveImageIds() }.getOrDefault(emptySet())
-            val items = entries.map { entry ->
-                ArchiveItem(
-                    term = entry.term,
-                    course = entry.course,
-                    week = entry.week,
-                    date = entry.date.takeIf { it.isNotBlank() }?.let { value ->
-                        runCatching { LocalDate.parse(value) }.getOrNull()
-                    },
-                    uri = entry.uri,
-                    fileName = entry.displayName,
-                    available = entry.sourceId in alive,
-                    sessionLabel = entry.sessionLabel,
-                )
+            val rows = if (fullAccess) runCatching { archiveStore.imageRows() }.getOrDefault(emptyList()) else emptyList()
+            val byId = rows.associateBy { it.id }
+            val byPath = rows.associateBy { it.relativePath to it.displayName }
+            val byName = rows.groupBy { it.displayName }
+            val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            val layout = runCatching { layoutStore.load() }.getOrDefault(LibraryLayout())
+            val remappedUris = mutableMapOf<String, String>()
+            fun locate(entry: ArchiveIndexEntry): ImageRow? =
+                (if (entry.sourceId > 0) byId[entry.sourceId] else null)
+                    ?: entry.relativePath.takeIf { it.isNotBlank() }?.let { byPath[it to entry.displayName] }
+                    ?: if (entry.sourceId <= 0 && fullAccess) linkRow(entry, byId, byName) else null
+            val items = withContext(Dispatchers.IO) {
+                entries.map { entry ->
+                    val row = locate(entry)
+                    val uri = if (row != null && row.id != entry.sourceId) {
+                        ContentUris.withAppendedId(collection, row.id).toString().also { remappedUris[entry.uri] = it }
+                    } else {
+                        entry.uri
+                    }
+                    ArchiveItem(
+                        term = entry.term,
+                        course = entry.course,
+                        week = entry.week,
+                        date = entry.date.takeIf { it.isNotBlank() }?.let { value ->
+                            runCatching { LocalDate.parse(value) }.getOrNull()
+                        },
+                        uri = uri,
+                        fileName = row?.displayName?.takeIf { entry.sourceId <= 0 && it.isNotBlank() } ?: entry.displayName,
+                        available = when {
+                            entry.sourceId > 0 -> !fullAccess || row != null
+                            row != null -> true
+                            else -> isReadable(entry.uri)
+                        },
+                        sessionLabel = entry.sessionLabel,
+                    )
+                }
+            }
+            val updated = entries.map { entry ->
+                val row = locate(entry)
+                when {
+                    row == null -> entry
+                    row.id != entry.sourceId -> entry.copy(
+                        sourceId = row.id,
+                        uri = remappedUris.getValue(entry.uri),
+                        displayName = row.displayName.takeIf { entry.sourceId <= 0 && it.isNotBlank() } ?: entry.displayName,
+                        relativePath = row.relativePath,
+                    )
+                    entry.relativePath.isBlank() && row.relativePath.isNotBlank() ->
+                        entry.copy(relativePath = row.relativePath)
+                    else -> entry
+                }
+            }
+            if (updated != entries) {
+                archiveIndexStore.rewrite(updated)
+                if (remappedUris.isNotEmpty()) {
+                    layoutStore.update { current ->
+                        current.copy(
+                            photoOrder = current.photoOrder.mapValues { (_, saved) ->
+                                saved.map { remappedUris[it] ?: it }
+                            },
+                        )
+                    }
+                }
             }
             val albums = items
                 .groupBy { it.term to it.course }
@@ -631,7 +844,147 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
                     )
                 }
                 .sortedWith(compareByDescending<com.classroll.photo.data.ArchiveAlbum> { it.term }.thenBy { it.course })
-            mutableState.update { it.copy(archiveItems = items, libraryAlbums = albums) }
+            mutableState.update { it.copy(archiveItems = items, libraryAlbums = albums, libraryLayout = layout) }
+        }
+    }
+
+    /** 按链接登记的照片没有媒体库 id，只能看还能不能打开。 */
+    private fun isReadable(uri: String): Boolean = runCatching {
+        getApplication<Application>().contentResolver.openInputStream(Uri.parse(uri))?.use { true } ?: false
+    }.getOrDefault(false)
+
+    /**
+     * 手动添加时只拿到选择器缓存链接的照片：缓存文件名形如 <媒体库id>_1_1_<文件大小>.jpg，
+     * id 和大小都能对上才算数；对不上就只在媒体库里有唯一同名行时换算，避免登记成别的照片。
+     */
+    private fun linkRow(
+        entry: ArchiveIndexEntry,
+        byId: Map<Long, ImageRow>,
+        byName: Map<String, List<ImageRow>>,
+    ): ImageRow? {
+        val stem = entry.displayName.substringBeforeLast('.').split('_')
+        if (stem.size >= 2) {
+            val cacheId = stem.first().toLongOrNull()
+            val cacheSize = stem.last().toLongOrNull()
+            if (cacheId != null && cacheId > 0L && cacheSize != null && cacheSize > 0L) {
+                byId[cacheId]?.takeIf { it.size == cacheSize }?.let { return it }
+            }
+        }
+        return byName[entry.displayName]?.singleOrNull()
+    }
+
+    /** 手工添加一门还没有照片的课程；学期和课程名都由用户填写。 */
+    fun addCustomCourse(term: String, course: String) {
+        val cleanTerm = term.trim().ifBlank { "未命名学期" }
+        val cleanCourse = course.trim()
+        if (cleanCourse.isBlank()) {
+            mutableState.update { it.copy(notice = "请填写课程名") }
+            return
+        }
+        viewModelScope.launch {
+            val exists = archiveIndexStore.load().any { it.term == cleanTerm && it.course == cleanCourse } ||
+                layoutStore.load().customCourses.any { it.term == cleanTerm && it.course == cleanCourse }
+            if (exists) {
+                mutableState.update { it.copy(notice = "「$cleanCourse」已经在 $cleanTerm 学期里了") }
+                return@launch
+            }
+            layoutStore.update { it.copy(customCourses = it.customCourses + CustomCourse(cleanTerm, cleanCourse)) }
+            mutableState.update { it.copy(libraryLayout = layoutStore.load(), notice = "已添加课程「$cleanCourse」") }
+        }
+    }
+
+    /** 在某门课下手工添加一个子条目，例如“实验报告”。 */
+    fun addCustomSession(term: String, course: String, name: String) {
+        val cleanName = name.trim()
+        if (cleanName.isBlank()) {
+            mutableState.update { it.copy(notice = "请填写子条目名称") }
+            return
+        }
+        viewModelScope.launch {
+            val exists = archiveIndexStore.load().any {
+                it.term == term && it.course == course && it.sessionLabel == cleanName
+            } || layoutStore.load().customSessions.any {
+                it.term == term && it.course == course && it.name == cleanName
+            }
+            if (exists) {
+                mutableState.update { it.copy(notice = "「$course」下已经有子条目「$cleanName」") }
+                return@launch
+            }
+            layoutStore.update { it.copy(customSessions = it.customSessions + CustomSession(term, course, cleanName)) }
+            mutableState.update {
+                it.copy(libraryLayout = layoutStore.load(), notice = "已在「$course」下添加子条目「$cleanName」")
+            }
+        }
+    }
+
+    /** 删除整个子条目：只清索引和顺序，原图不动。 */
+    fun removeCustomSession(term: String, course: String, name: String) {
+        viewModelScope.launch {
+            archiveIndexStore.removeSession(term, course, name)
+            val subKey = LibraryLayout.subKey(term, course, name)
+            layoutStore.update { layout ->
+                layout.copy(
+                    customSessions = layout.customSessions.filterNot {
+                        it.term == term && it.course == course && it.name == name
+                    },
+                    photoOrder = layout.photoOrder - subKey,
+                )
+            }
+            refreshLibrary()
+            mutableState.update { it.copy(notice = "已删除子条目「$name」，原图未删除") }
+        }
+    }
+
+    /** 删除某次课条目：只清索引和顺序，原图不动；手工子条目里的照片不跟着删。 */
+    fun removeArchivedSession(term: String, course: String, week: Int, date: String) {
+        viewModelScope.launch {
+            val subNames = layoutStore.load().customSessions
+                .filter { it.term == term && it.course == course }
+                .mapTo(mutableSetOf()) { it.name }
+            val removed = archiveIndexStore.load()
+                .filter {
+                    it.term == term && it.course == course && it.week == week && it.date == date &&
+                        it.sessionLabel !in subNames
+                }
+                .mapTo(mutableSetOf()) { it.uri }
+            archiveIndexStore.removeByUris(removed)
+            val key = LibraryLayout.sessionKey(term, course, week, date)
+            layoutStore.update { it.copy(photoOrder = it.photoOrder - key) }
+            refreshLibrary()
+            mutableState.update { it.copy(notice = "已删除「$course」的这次课，原图未删除") }
+        }
+    }
+
+    /** 删除某一周的全部归档条目：只清索引和顺序，原图不动；手工子条目里的照片不跟着删。 */
+    fun removeArchivedWeek(term: String, week: Int) {
+        viewModelScope.launch {
+            val subNames = layoutStore.load().customSessions
+                .filter { it.term == term }
+                .mapTo(mutableSetOf()) { it.name }
+            val removed = archiveIndexStore.load()
+                .filter { it.term == term && it.week == week && it.sessionLabel !in subNames }
+                .mapTo(mutableSetOf()) { it.uri }
+            archiveIndexStore.removeByUris(removed)
+            layoutStore.update { layout ->
+                layout.copy(photoOrder = layout.photoOrder.filterKeys { !LibraryLayout.isSessionKeyOf(it, term, week) })
+            }
+            refreshLibrary()
+            val label = if (week > 0) "第 $week 周" else "未识别周次"
+            mutableState.update { it.copy(notice = "已删除 $label 的归档记录，原图未删除") }
+        }
+    }
+
+    fun setCourseOrder(keys: List<String>) {
+        viewModelScope.launch {
+            layoutStore.update { it.copy(courseOrder = keys) }
+            mutableState.update { it.copy(libraryLayout = layoutStore.load()) }
+        }
+    }
+
+    fun setPhotoOrder(sessionKey: String, uris: List<String>) {
+        viewModelScope.launch {
+            layoutStore.update { it.copy(photoOrder = it.photoOrder + (sessionKey to uris)) }
+            mutableState.update { it.copy(libraryLayout = layoutStore.load()) }
         }
     }
 
@@ -639,6 +992,15 @@ class ScanViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteArchiveCourse(term: String, course: String) {
         viewModelScope.launch {
             archiveIndexStore.removeCourse(term, course)
+            val courseKey = LibraryLayout.courseKey(term, course)
+            layoutStore.update { layout ->
+                layout.copy(
+                    customCourses = layout.customCourses.filterNot { it.term == term && it.course == course },
+                    customSessions = layout.customSessions.filterNot { it.term == term && it.course == course },
+                    courseOrder = layout.courseOrder.filterNot { it == courseKey },
+                    photoOrder = layout.photoOrder.filterKeys { !it.startsWith("$courseKey\u0001") },
+                )
+            }
             refreshLibrary()
             mutableState.update { it.copy(notice = "已从归档移除「$course」，原图不受影响") }
         }
